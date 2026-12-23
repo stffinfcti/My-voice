@@ -1,4 +1,4 @@
-/* My Voice: app logic. Records 16 kHz mono WAV in the browser and talks to the api/ endpoints. */
+/* My Voice: app logic. Records mono WAV in the browser at the mic's own rate and talks to the api/ endpoints. */
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
@@ -25,7 +25,7 @@
     clearTimeout(toast.h); toast.h = setTimeout(() => el.classList.remove("on"), ms);
   }
 
-  /* ---------------- audio: getUserMedia -> Web Audio -> 16 kHz mono 16-bit WAV ---------------- */
+  /* ---------------- audio: getUserMedia -> Web Audio -> mono 16-bit WAV ---------------- */
   const Mic = {
     ctx: null, stream: null, src: null, proc: null, an: null, mute: null, chunks: [], on: false, tbuf: null,
     // Must run synchronously inside the tap handler (iOS only unlocks audio during a user gesture).
@@ -81,15 +81,6 @@
       return { blob: encodeWav(all, sr), seconds: n / sr, env: envelope(all, 72) };
     },
   };
-  function resample(x, from, to) {
-    if (from === to) return x;
-    const r = from / to, n = Math.floor(x.length / r), y = new Float32Array(n);
-    for (let i = 0; i < n; i++) {            // box filter + decimate (good enough for speech at 16 kHz)
-      const a = Math.floor(i * r), b = Math.min(x.length, Math.floor((i + 1) * r));
-      let s = 0; for (let j = a; j < b; j++) s += x[j]; y[i] = s / Math.max(1, b - a);
-    }
-    return y;
-  }
   function encodeWav(x, sr) {
     const b = new ArrayBuffer(44 + x.length * 2), v = new DataView(b);
     const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
@@ -575,6 +566,7 @@
         const fd = new FormData();
         fd.append("audio", blob, "talk.wav"); fd.append("voice", S.voice || ""); fd.append("expected", inp.value.trim());
         const r = await fetch("api/transcribe", { method: "POST", body: fd });
+        if (r.status === 404) setVoice(null);   // the server restarted and forgot this voice
         if (!r.ok) throw new Error(await errText(r, "Couldn't understand that recording."));
         renderResult(await r.json(), env);
         st.textContent = "Tap to talk";

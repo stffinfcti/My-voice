@@ -2,7 +2,7 @@
 import io, os, re, glob, time, uuid, difflib, threading, tempfile
 import numpy as np, soundfile as sf
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 import core
 from phrases import TRAIN, TEST, MIN_TO_TRAIN
@@ -12,24 +12,38 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VOICES = {}            # id -> adapter dict (kept in memory for this server run)
 JOBS = {}              # job id -> {"state","progress","desc","voice","error"}
 MAX_AUDIO_BYTES = 8_000_000
+MAX_VOICE_BYTES = 50_000_000
+# Debugging only: keeps the latest take on disk and serves it to anyone who has the link. Off unless asked for.
+DEBUG_AUDIO = os.environ.get("MYVOICE_DEBUG_AUDIO") == "1"
 LAST_WAV = os.path.join(tempfile.gettempdir(), "myvoice_last.wav")
+
+def _add_voice(ad, vid=None):
+    """Store an adapter under a server-made id. core caches the loaded model by that id, so never trust the file's own."""
+    vid = vid or "v-" + uuid.uuid4().hex[:10]
+    ad["id"] = vid; VOICES[vid] = ad
+    return vid
+
 for p in sorted(glob.glob(os.path.join(HERE, "voices", "*.safetensors"))):
-    try: VOICES["demo-" + os.path.splitext(os.path.basename(p))[0]] = core.load_adapter(p)
+    try: _add_voice(core.load_adapter(p), "demo-" + os.path.splitext(os.path.basename(p))[0])
     except Exception as e: print("skip demo voice", p, e)
 
 def _wav(upload: UploadFile):
     data = upload.file.read(MAX_AUDIO_BYTES + 1)
     if len(data) > MAX_AUDIO_BYTES: raise HTTPException(413, "Recording too long.")
-    try: open(LAST_WAV, "wb").write(data)          # keep the latest take so you can listen to what the server got
-    except Exception: pass
+    if DEBUG_AUDIO:
+        with open(LAST_WAV, "wb") as f: f.write(data)
     try: y, sr = sf.read(io.BytesIO(data), dtype="float32")
     except Exception: raise HTTPException(400, "Couldn't read that recording.")
     return (sr, y)
 
-@app.get("/api/last.wav")
-def last_wav():
-    if not os.path.exists(LAST_WAV): raise HTTPException(404, "No recording yet")
-    return FileResponse(LAST_WAV, media_type="audio/wav")
+if DEBUG_AUDIO:
+    @app.get("/api/last.wav")
+    def last_wav():
+        if not os.path.exists(LAST_WAV): raise HTTPException(404, "No recording yet")
+        return FileResponse(LAST_WAV, media_type="audio/wav")
+
+# The endpoints below are plain "def" on purpose: FastAPI runs those in worker threads, so slow model
+# work doesn't freeze every other request (page loads, training progress) while it runs.
 
 @app.get("/api/info")
 def info():
@@ -38,8 +52,9 @@ def info():
             "demo_voices": [k for k in VOICES if k.startswith("demo-")]}
 
 @app.post("/api/train")
-async def train(files: list[UploadFile] = File(...), indices: str = Form(...)):
-    idx = [int(x) for x in indices.split(",") if x.strip() != ""]
+def train(files: list[UploadFile] = File(...), indices: str = Form(...)):
+    try: idx = [int(x) for x in indices.split(",") if x.strip() != ""]
+    except ValueError: raise HTTPException(400, "Bad phrase index.")
     if len(idx) != len(files) or len(idx) < MIN_TO_TRAIN: raise HTTPException(400, f"Record at least {MIN_TO_TRAIN} phrases.")
     if any(i < 0 or i >= len(TRAIN) for i in idx): raise HTTPException(400, "Bad phrase index.")
     clips = [_wav(f) for f in files]; texts = [TRAIN[i] for i in idx]
@@ -48,7 +63,7 @@ async def train(files: list[UploadFile] = File(...), indices: str = Form(...)):
         try:
             def prog(frac, desc=""): JOBS[job].update(progress=float(frac), desc=desc)
             ad = core.train_personal(clips, texts, progress=prog)
-            vid = "v-" + uuid.uuid4().hex[:10]; VOICES[vid] = ad
+            vid = _add_voice(ad)
             JOBS[job].update(state="done", progress=1.0, voice=vid, seconds=ad["train_seconds"], n=ad["n_clips"])
         except Exception as e:
             JOBS[job].update(state="error", error=str(e))
@@ -73,9 +88,11 @@ def _mark(hyp, ref):
     return out
 
 @app.post("/api/transcribe")
-async def transcribe(audio: UploadFile = File(...), voice: str = Form(""), expected: str = Form("")):
+def transcribe(audio: UploadFile = File(...), voice: str = Form(""), expected: str = Form("")):
+    if voice and voice not in VOICES:  # e.g. the server restarted; don't quietly answer with the shared model
+        raise HTTPException(404, "Your voice isn't on this server any more. Load your voice file, or talk again to use the shared model.")
     clip = _wav(audio)
-    ad = VOICES.get(voice) if voice else None
+    ad = VOICES[voice] if voice else None
     t0 = time.time()
     a = core.transcribe(clip, "stock"); b = core.transcribe(clip, "mine", ad)
     res = {"regular": a, "myvoice": b, "seconds": round(time.time() - t0, 2)}
@@ -88,19 +105,23 @@ async def transcribe(audio: UploadFile = File(...), voice: str = Form(""), expec
 @app.get("/api/voice/{vid}")
 def download_voice(vid: str):
     if vid not in VOICES: raise HTTPException(404, "Unknown voice")
-    path = os.path.join(tempfile.mkdtemp(), "my-voice.safetensors")
-    core.save_adapter(VOICES[vid], path)
-    return FileResponse(path, filename="my-voice.safetensors")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "my-voice.safetensors")
+        core.save_adapter(VOICES[vid], path)
+        with open(path, "rb") as f: data = f.read()
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="my-voice.safetensors"'})
 
 @app.post("/api/voice")
-async def upload_voice(file: UploadFile = File(...)):
-    data = await file.read()
-    if len(data) > 50_000_000: raise HTTPException(413, "File too big.")
-    path = os.path.join(tempfile.mkdtemp(), "v.safetensors"); open(path, "wb").write(data)
-    try: ad = core.load_adapter(path)
-    except Exception as e: raise HTTPException(400, f"Not a My Voice file: {e}")
-    vid = "v-" + uuid.uuid4().hex[:10]; VOICES[vid] = ad
-    return {"voice": vid, "n": ad.get("n_clips")}
+def upload_voice(file: UploadFile = File(...)):
+    data = file.file.read(MAX_VOICE_BYTES + 1)
+    if len(data) > MAX_VOICE_BYTES: raise HTTPException(413, "File too big.")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "v.safetensors")
+        with open(path, "wb") as f: f.write(data)
+        try: ad = core.load_adapter(path)
+        except Exception as e: raise HTTPException(400, f"Not a My Voice file: {e}")
+    return {"voice": _add_voice(ad), "n": ad.get("n_clips")}
 
 # Frontend: the designed web/ folder if present (sibling of app/), else the fallback static/ page.
 WEB = os.environ.get("MYVOICE_WEB") or next((d for d in [os.path.join(HERE, "..", "web"), os.path.join(HERE, "web"), os.path.join(HERE, "static")]
