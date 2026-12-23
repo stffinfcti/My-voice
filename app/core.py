@@ -156,7 +156,9 @@ def load_adapter(path):
     import json
     from safetensors import safe_open
     with safe_open(path, framework="pt") as f:
-        meta = json.loads(f.metadata()["myvoice"])
+        header = (f.metadata() or {}).get("myvoice")
+        if not header: raise ValueError("it has no My Voice data in it.")
+        meta = json.loads(header)
         meta["weights"] = {k: f.get_tensor(k) for k in f.keys()}
     if meta.get("base") != BASE_MODEL:
         raise ValueError(f"This voice file was made for {meta.get('base')}, the app runs {BASE_MODEL}.")
